@@ -1,4 +1,5 @@
-use soltax_common::EnhancedTransaction;
+use soltax_common::wallets::{addresses, load_wallets};
+use soltax_common::{EnhancedTransaction, History, TRANSACTIONS_FILE};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -11,37 +12,19 @@ const PAGE_LIMIT: u32 = 100;
 const MAX_RETRIES: u32 = 5;
 const PAGE_DELAY: Duration = Duration::from_millis(150);
 
-fn year_bounds(year: i32) -> (i64, i64) {
-    let start = year_to_ts(year, 1, 1);
-    let end = year_to_ts(year + 1, 1, 1) - 1;
-    (start, end)
-}
-
-fn year_to_ts(y: i32, m: u32, d: u32) -> i64 {
-    let y2 = if m <= 2 { y as i64 - 1 } else { y as i64 };
-    let m2 = if m <= 2 { m as i64 + 9 } else { m as i64 - 3 };
-    let days = 365 * y2 + y2 / 4 - y2 / 100 + y2 / 400 + (m2 * 153 + 2) / 5 + d as i64 - 719469;
-    days * 86400
-}
-
-fn output_file(year: i32) -> String {
-    format!("data/transactions_{year}.json")
-}
-
-fn load_existing(path: &str) -> Vec<EnhancedTransaction> {
-    if !Path::new(path).exists() {
-        return Vec::new();
-    }
-    let data = fs::read_to_string(path).expect("failed to read existing transactions file");
-    serde_json::from_str(&data).expect("failed to parse existing transactions file")
-}
-
-fn save(txs: &[EnhancedTransaction], path: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// Replace the file in one step, so an interrupted save keeps the previous history.
+fn save(history: &History, path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let dir = Path::new(path).parent().unwrap();
     fs::create_dir_all(dir)?;
-    let file = fs::File::create(path)?;
-    serde_json::to_writer_pretty(file, txs)?;
+    let partial = format!("{path}.partial");
+    serde_json::to_writer_pretty(fs::File::create(&partial)?, history)?;
+    fs::rename(partial, path)?;
     Ok(())
+}
+
+/// The request URL carries the API key; keep it out of error messages.
+fn hide_url(e: reqwest::Error) -> reqwest::Error {
+    e.without_url()
 }
 
 async fn fetch_page(
@@ -50,8 +33,11 @@ async fn fetch_page(
     api_key: &str,
     before_sig: Option<&str>,
 ) -> Result<Vec<EnhancedTransaction>, Box<dyn std::error::Error>> {
+    // `balanceChanged` adds transfers that only touch the wallet's token accounts;
+    // by default the API omits them, which would lose incoming tokens.
+    // https://www.helius.dev/docs/enhanced-transactions/transaction-history
     let mut url = format!(
-        "{}/{}/transactions?api-key={}&limit={}",
+        "{}/{}/transactions?api-key={}&limit={}&token-accounts=balanceChanged",
         HELIUS_BASE, address, api_key, PAGE_LIMIT
     );
     if let Some(sig) = before_sig {
@@ -59,7 +45,7 @@ async fn fetch_page(
     }
 
     for attempt in 0..MAX_RETRIES {
-        let resp = client.get(&url).send().await?;
+        let resp = client.get(&url).send().await.map_err(hide_url)?;
         let status = resp.status();
 
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -78,89 +64,64 @@ async fn fetch_page(
 
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!("API error {}: {}", status, body).into());
+            return Err(format!("API error {}: {}", status, body.replace(api_key, "<key>")).into());
         }
 
-        let txs: Vec<EnhancedTransaction> = resp.json().await?;
+        let txs: Vec<EnhancedTransaction> = resp.json().await.map_err(hide_url)?;
         return Ok(txs);
     }
 
     Err("max retries exceeded".into())
 }
 
+/// Page through a wallet's whole history, newest first.
+async fn fetch_history(
+    client: &reqwest::Client,
+    address: &str,
+    api_key: &str,
+) -> Result<Vec<EnhancedTransaction>, Box<dyn std::error::Error>> {
+    let mut history: Vec<EnhancedTransaction> = Vec::new();
+    loop {
+        let before_sig = history.last().map(|tx| tx.signature.as_str());
+        let page = fetch_page(client, address, api_key, before_sig).await?;
+        if page.is_empty() {
+            return Ok(history);
+        }
+        history.extend(page);
+        eprintln!("  {} transactions", history.len());
+        sleep(PAGE_DELAY).await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
-    let api_key = env::var("HELIUS_API_KEY").expect("HELIUS_API_KEY must be set");
-    let address = env::var("WALLET_ADDRESS").expect("WALLET_ADDRESS must be set");
-
-    let year: i32 = env::args()
-        .nth(1)
-        .map(|s| s.parse().expect("usage: soltax-fetcher <year>"))
-        .unwrap_or(2025);
-
-    let (start_ts, end_ts) = year_bounds(year);
-    let out_path = output_file(year);
-
-    eprintln!("fetching {year} transactions (ts {start_ts}..{end_ts})");
-    eprintln!("output: {out_path}");
-
-    let mut existing = load_existing(&out_path);
-    let known_sigs: HashSet<String> = existing.iter().map(|tx| tx.signature.clone()).collect();
-    eprintln!("loaded {} existing transactions", existing.len());
+    let api_key = env::var("HELIUS_API_KEY").unwrap_or_default();
+    if api_key.is_empty() {
+        return Err("HELIUS_API_KEY must be set in .env".into());
+    }
+    let wallets = load_wallets()?;
 
     let client = reqwest::Client::new();
-    let mut new_txs: Vec<EnhancedTransaction> = Vec::new();
-    let mut before_sig: Option<String> = None;
-    let mut page = 0u32;
-
-    loop {
-        page += 1;
-        let txs = fetch_page(&client, &address, &api_key, before_sig.as_deref()).await?;
-
-        if txs.is_empty() {
-            break;
-        }
-
-        let mut hit_before_year = false;
-        let count_before = new_txs.len();
-
-        for tx in txs {
-            before_sig = Some(tx.signature.clone());
-
-            if let Some(ts) = tx.timestamp {
-                if ts < start_ts {
-                    hit_before_year = true;
-                    break;
-                }
-                if ts <= end_ts && !known_sigs.contains(&tx.signature) {
-                    new_txs.push(tx);
-                }
-            }
-        }
-
-        eprintln!(
-            "page {}: +{} new (total new {})",
-            page,
-            new_txs.len() - count_before,
-            new_txs.len()
-        );
-
-        if hit_before_year {
-            break;
-        }
-
-        sleep(PAGE_DELAY).await;
+    let mut txs: Vec<EnhancedTransaction> = Vec::new();
+    // A transfer between two listed wallets is in both histories.
+    let mut seen: HashSet<String> = HashSet::new();
+    for wallet in &wallets {
+        eprintln!("fetching {} ({})", wallet.label, wallet.public_address);
+        let history = fetch_history(&client, &wallet.public_address, &api_key).await?;
+        txs.extend(history.into_iter().filter(|tx| seen.insert(tx.signature.clone())));
     }
+    txs.sort_by_key(|tx| std::cmp::Reverse((tx.timestamp, tx.slot)));
 
-    eprintln!("fetched {} new transactions", new_txs.len());
-
-    existing.extend(new_txs);
-    existing.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-
-    save(&existing, &out_path)?;
-    eprintln!("saved {} total transactions to {out_path}", existing.len());
+    // Written only once every wallet succeeded, so a report never sees part of the portfolio.
+    let history = History { wallets: addresses(&wallets), transactions: txs };
+    save(&history, TRANSACTIONS_FILE)?;
+    eprintln!(
+        "saved {} transactions from {} wallets to {TRANSACTIONS_FILE}",
+        history.transactions.len(),
+        wallets.len()
+    );
 
     Ok(())
 }

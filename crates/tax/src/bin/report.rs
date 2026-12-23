@@ -1,22 +1,17 @@
+use soltax_common::wallets::{Wallet, addresses, load_wallets};
 use soltax_common::{
-    EnhancedTransaction, GainLoss, Lot, PriceMap, SOL_MINT, TaxEvent, is_sol_pegged,
-    is_stablecoin, price_key, ts_to_date,
+    GainLoss, History, Lot, PriceMap, REPORT_YEAR_FILE, SOL_MINT, TRANSACTIONS_FILE, TaxEvent,
+    TaxEventKind, gain_loss_file, is_sol_pegged, is_stablecoin, price_key, ts_from_civil, ts_to_date,
 };
 use soltax_tax::{events, fifo, filter};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-const TX_FILES: &[&str] = &[
-    "data/transactions_2024.json",
-    "data/transactions_2025.json",
-];
+const DEFAULT_YEAR: i64 = 2026;
 const PRICES_FILE: &str = "data/prices.json";
 const LOTS_FILE: &str = "data/initial_lots.json";
 const TRACKED_FILE: &str = "data/tracked_tokens.json";
-const OUTPUT_EVENTS: &str = "data/tax_events.json";
-const OUTPUT_REPORT: &str = "data/gain_loss.json";
-const OUTPUT_REMAINING: &str = "data/remaining_lots.json";
 const MANUAL_GAINS_FILE: &str = "data/manual_gains.json";
 
 /// Well-known tokens that are auto-marked as tracked.
@@ -31,20 +26,6 @@ const KNOWN_TOKENS: &[&str] = &[
     "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", // BONK
     "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R", // RAY
 ];
-
-fn derive_wallet(txs: &[EnhancedTransaction]) -> String {
-    let mut counts = HashMap::<String, usize>::new();
-    for tx in txs {
-        if let Some(fp) = &tx.fee_payer {
-            *counts.entry(fp.clone()).or_default() += 1;
-        }
-    }
-    counts
-        .into_iter()
-        .max_by_key(|(_, c)| *c)
-        .map(|(k, _)| k)
-        .unwrap_or_default()
-}
 
 fn auto_fill_known_prices(prices: &mut PriceMap, needed: &HashSet<String>) {
     let mut stable_count = 0;
@@ -143,37 +124,56 @@ fn resolve_tracked_tokens(all_events: &[TaxEvent]) -> Option<HashSet<String>> {
     }
 }
 
-fn main() {
+/// Rows in single-wallet files may omit `wallet`.
+fn fill_wallet(wallet: &mut String, wallets: &[Wallet], file: &str) -> Result<(), String> {
+    if wallet.is_empty() {
+        let [only] = wallets else {
+            return Err(format!("{file}: every row needs a wallet address"));
+        };
+        *wallet = only.public_address.clone();
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
-    // Load transactions from all years
-    let mut txs = Vec::new();
-    for tx_file in TX_FILES {
-        if !Path::new(tx_file).exists() {
-            eprintln!("skipping {tx_file} (not found)");
-            continue;
-        }
-        let tx_data = fs::read_to_string(tx_file).expect(&format!("failed to read {tx_file}"));
-        let file_txs: Vec<EnhancedTransaction> =
-            serde_json::from_str(&tx_data).expect(&format!("failed to parse {tx_file}"));
-        eprintln!("loaded {} transactions from {tx_file}", file_txs.len());
-        txs.extend(file_txs);
+    let year: i64 = std::env::args()
+        .nth(1)
+        .map_or(DEFAULT_YEAR, |s| s.parse().expect("usage: soltax-report [year]"));
+    let year_start = ts_from_civil(year, 1, 1);
+    let year_end = ts_from_civil(year + 1, 1, 1);
+
+    let output_events = format!("data/tax_events_{year}.json");
+    let output_report = gain_loss_file(year);
+    let output_remaining = format!("data/remaining_lots_{year}.json");
+
+    let wallets = load_wallets()?;
+    let owned = addresses(&wallets);
+
+    let tx_data = fs::read_to_string(TRANSACTIONS_FILE)
+        .map_err(|e| format!("{TRANSACTIONS_FILE}: {e}; run soltax-fetcher"))?;
+    let history: History = serde_json::from_str(&tx_data)?;
+    if history.wallets != owned {
+        return Err(format!("{TRANSACTIONS_FILE} covers other wallets; re-run soltax-fetcher").into());
     }
-    let wallet = std::env::var("WALLET_ADDRESS").unwrap_or_else(|_| derive_wallet(&txs));
-    eprintln!("wallet: {wallet}");
+    // Later activity must not change this year's report
+    let mut txs = history.transactions;
+    txs.retain(|tx| tx.timestamp.is_none_or(|ts| ts < year_end));
+    eprintln!("loaded {} transactions for {} wallets", txs.len(), wallets.len());
 
     // Filter spam
-    let filtered = filter::apply(txs, &wallet);
+    let filtered = filter::apply(txs, &owned);
     eprintln!("{} transactions after filtering", filtered.len());
 
-    // Extract all events
-    let all_events = events::extract_all(&filtered, &wallet);
+    // Extract all events; earlier years only build up lots
+    let all_events = events::extract_all(&filtered, &owned);
     eprintln!("{} tax events extracted", all_events.len());
 
     // Resolve tracked tokens (may generate file and exit)
     let tracked = match resolve_tracked_tokens(&all_events) {
         Some(t) => t,
-        None => return,
+        None => return Ok(()),
     };
 
     // Filter events to only tracked tokens
@@ -187,11 +187,11 @@ fn main() {
 
     // Write filtered events for inspection
     let events_json = serde_json::to_string_pretty(&tracked_events).unwrap();
-    fs::write(OUTPUT_EVENTS, &events_json).unwrap();
+    fs::write(&output_events, &events_json).unwrap();
 
     // Collect needed prices (daily)
-    let needed: HashSet<String> = tracked_events
-        .iter()
+    let priced = || tracked_events.iter().filter(|e| e.kind != TaxEventKind::Transfer);
+    let needed: HashSet<String> = priced()
         .map(|e| price_key(&e.mint, e.timestamp))
         .collect();
 
@@ -207,9 +207,10 @@ fn main() {
     // Find missing prices
     let mut mint_dates: HashMap<String, HashSet<String>> = HashMap::new();
     let mut mint_volume: HashMap<String, f64> = HashMap::new();
-    for event in &tracked_events {
+    for event in priced() {
         let key = price_key(&event.mint, event.timestamp);
-        if !prices.contains_key(&key) {
+        // 0.0 is the placeholder written below, not a price
+        if prices.get(&key).is_none_or(|p| *p <= 0.0) {
             mint_dates
                 .entry(event.mint.clone())
                 .or_default()
@@ -244,32 +245,50 @@ fn main() {
         }
         let json = serde_json::to_string_pretty(&template).unwrap();
         fs::write(PRICES_FILE, &json).unwrap();
-        eprintln!("\nupdated {PRICES_FILE} — fill in 0.0 entries and re-run");
-        return;
+        return Err(format!(
+            "no report written: run soltax-prices or fill in the 0.0 entries in {PRICES_FILE}, then re-run"
+        ).into());
     }
 
     eprintln!("all prices available");
 
     // Load initial lots
-    let initial_lots: Vec<Lot> = if Path::new(LOTS_FILE).exists() {
+    let mut initial_lots: Vec<Lot> = if Path::new(LOTS_FILE).exists() {
         let data = fs::read_to_string(LOTS_FILE).unwrap();
         serde_json::from_str(&data).unwrap()
     } else {
         eprintln!("no {} found, starting with empty lots", LOTS_FILE);
         Vec::new()
     };
+    for lot in &mut initial_lots {
+        fill_wallet(&mut lot.wallet, &wallets, LOTS_FILE)?;
+        if !owned.contains(&lot.wallet) {
+            return Err(format!("{LOTS_FILE}: unknown wallet {}", lot.wallet).into());
+        }
+    }
+    if !initial_lots.is_empty() {
+        eprintln!(
+            "warning: {} initial lots added on top of the fetched history; any whose receipt is in it count twice",
+            initial_lots.len()
+        );
+    }
 
     // Run FIFO — need owned events
     let owned_events: Vec<TaxEvent> = tracked_events.into_iter().cloned().collect();
-    // Only report gain/loss for 2025 (Jan 1 2025 00:00 UTC)
-    let report_from: i64 = 1735689600;
     let mut engine = fifo::FifoEngine::new(initial_lots);
-    engine.process(&owned_events, &prices, Some(report_from));
+    engine.process(&owned_events, &prices, Some(year_start));
 
     if !engine.missing_prices.is_empty() {
         eprintln!(
             "warning: {} events skipped due to missing prices",
             engine.missing_prices.len()
+        );
+    }
+
+    for t in &engine.unsourced_transfers {
+        eprintln!(
+            "warning: {} {} moved out of {} without cost basis ({})",
+            t.amount, t.mint, t.wallet, t.signature
         );
     }
 
@@ -280,52 +299,57 @@ fn main() {
     let mut all_results = engine.results;
     if Path::new(MANUAL_GAINS_FILE).exists() {
         let data = fs::read_to_string(MANUAL_GAINS_FILE).unwrap();
-        let manual: Vec<GainLoss> = serde_json::from_str(&data).unwrap();
-        eprintln!("{} manual gain/loss entries loaded", manual.len());
+        let mut manual: Vec<GainLoss> = serde_json::from_str(&data).unwrap();
+        manual.retain(|gl| (year_start..year_end).contains(&gl.timestamp));
+        for gl in &mut manual {
+            fill_wallet(&mut gl.wallet, &wallets, MANUAL_GAINS_FILE)?;
+        }
+        eprintln!("{} manual gain/loss entries for {year}", manual.len());
         all_results.extend(manual);
     }
 
     // Write results
     let report = serde_json::to_string_pretty(&all_results).unwrap();
-    fs::write(OUTPUT_REPORT, &report).unwrap();
+    fs::write(&output_report, &report).unwrap();
     eprintln!(
-        "wrote {} gain/loss records to {OUTPUT_REPORT}",
+        "wrote {} gain/loss records to {output_report}",
         all_results.len()
     );
 
     let remaining = serde_json::to_string_pretty(&remaining_lots).unwrap();
-    fs::write(OUTPUT_REMAINING, &remaining).unwrap();
+    fs::write(&output_remaining, &remaining).unwrap();
+
+    // (records, units, proceeds) without cost basis, however small
+    let mut uncovered: BTreeMap<(&str, &str), (usize, f64, f64)> = BTreeMap::new();
+    for gl in all_results.iter().filter(|gl| gl.uncovered_amount > 0.0) {
+        let entry = uncovered.entry((&gl.wallet, &gl.mint)).or_default();
+        entry.0 += 1;
+        entry.1 += gl.uncovered_amount;
+        entry.2 += gl.uncovered_amount / gl.amount * gl.proceeds_usd;
+    }
+    for ((wallet, mint), (count, amount, proceeds)) in uncovered {
+        eprintln!(
+            "warning: {count} sales from {wallet} include {amount} {mint} (${proceeds:.4}) without cost basis, counted as all gain"
+        );
+    }
+    eprintln!("assumed: tokens from outside wallets cost their market value on arrival;");
+    eprintln!("         tokens sent to outside wallets were sold at market value");
 
     // Summary (from all results including manual)
-    let summary = {
-        let mut s = fifo::TaxSummary {
-            short_term_gain: 0.0, short_term_loss: 0.0,
-            long_term_gain: 0.0, long_term_loss: 0.0, net: 0.0,
-        };
-        for gl in &all_results {
-            match gl.holding_period {
-                soltax_common::HoldingPeriod::ShortTerm => {
-                    if gl.gain_loss_usd >= 0.0 { s.short_term_gain += gl.gain_loss_usd; }
-                    else { s.short_term_loss += gl.gain_loss_usd; }
-                }
-                soltax_common::HoldingPeriod::LongTerm => {
-                    if gl.gain_loss_usd >= 0.0 { s.long_term_gain += gl.gain_loss_usd; }
-                    else { s.long_term_loss += gl.gain_loss_usd; }
-                }
-            }
-        }
-        s.net = s.short_term_gain + s.short_term_loss + s.long_term_gain + s.long_term_loss;
-        s
-    };
-    eprintln!("\n=== 2025 Tax Summary ===");
+    let summary = fifo::TaxSummary::of(&all_results);
+    eprintln!("\n=== {year} Tax Summary ===");
     eprintln!("Short-term gains:  ${:.2}", summary.short_term_gain);
     eprintln!("Short-term losses: ${:.2}", summary.short_term_loss);
     eprintln!("Long-term gains:   ${:.2}", summary.long_term_gain);
     eprintln!("Long-term losses:  ${:.2}", summary.long_term_loss);
     eprintln!("Net:               ${:.2}", summary.net);
+    for w in &wallets {
+        let own = all_results.iter().filter(|gl| gl.wallet == w.public_address);
+        eprintln!("  {}: ${:.2}", w.label, fifo::TaxSummary::of(own).net);
+    }
 
     // Export Form 8949 CSV for TurboTax
-    let csv_path = "data/form_8949.csv";
+    let csv_path = format!("data/form_8949_{year}.csv");
     let mut csv = String::new();
     csv.push_str("Description,Date Acquired,Date Sold,Proceeds,Cost Basis,Gain or Loss,Term\n");
 
@@ -352,13 +376,21 @@ fn main() {
         } else {
             gl.mint.clone()
         };
-        let desc = format!("{:.4} {} ({})", gl.amount, mint_short, &gl.signature[..8]);
+        let label = wallets
+            .iter()
+            .find(|w| w.public_address == gl.wallet)
+            .map_or(gl.wallet.as_str(), |w| w.label.as_str())
+            .replace('"', "\"\"");
+        let desc = format!("{:.4} {} ({}) {label}", gl.amount, mint_short, gl.signature.get(..8).unwrap_or(&gl.signature));
         csv.push_str(&format!(
             "\"{}\",{},{},{:.2},{:.2},{:.2},{}\n",
             desc, date_acquired, date_sold, gl.proceeds_usd, gl.cost_basis_usd, gl.gain_loss_usd, term
         ));
     }
 
-    fs::write(csv_path, &csv).unwrap();
+    fs::write(&csv_path, &csv).unwrap();
     eprintln!("wrote Form 8949 CSV to {csv_path}");
+
+    fs::write(REPORT_YEAR_FILE, year.to_string())?;
+    Ok(())
 }

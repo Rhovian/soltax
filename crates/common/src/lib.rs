@@ -1,5 +1,23 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+pub mod wallets;
+
+pub const TRANSACTIONS_FILE: &str = "data/transactions.json";
+/// Year of the latest report, so the browser opens the matching files.
+pub const REPORT_YEAR_FILE: &str = "data/report_year.json";
+
+pub fn gain_loss_file(year: i64) -> String {
+    format!("data/gain_loss_{year}.json")
+}
+
+/// Contents of [`TRANSACTIONS_FILE`]: full on-chain history of `wallets`,
+/// newest first, one entry per signature.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct History {
+    pub wallets: HashSet<String>,
+    pub transactions: Vec<EnhancedTransaction>,
+}
 
 /// SOL mint placeholder used as the "token" for native SOL movements.
 pub const SOL_MINT: &str = "So11111111111111111111111111111111111111112";
@@ -36,6 +54,7 @@ pub fn is_eth_pegged(mint: &str) -> bool {
 pub struct EnhancedTransaction {
     pub signature: String,
     pub timestamp: Option<i64>,
+    pub slot: Option<u64>,
     #[serde(default)]
     pub description: String,
     #[serde(rename = "type")]
@@ -75,12 +94,18 @@ pub enum TaxEventKind {
     Acquisition,
     Disposal,
     Fee,
+    /// Move between two wallets of the portfolio: not taxed, basis follows the tokens.
+    Transfer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaxEvent {
     pub timestamp: i64,
     pub signature: String,
+    pub wallet: String,
+    /// Receiving wallet; set only for `Transfer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_wallet: Option<String>,
     pub kind: TaxEventKind,
     pub mint: String,
     pub amount: f64,
@@ -89,6 +114,8 @@ pub struct TaxEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lot {
+    #[serde(default)]
+    pub wallet: String,
     pub mint: String,
     pub amount: f64,
     pub cost_basis_usd: f64,
@@ -103,6 +130,8 @@ pub enum HoldingPeriod {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GainLoss {
+    #[serde(default)]
+    pub wallet: String,
     pub signature: String,
     pub timestamp: i64,
     pub mint: String,
@@ -110,11 +139,21 @@ pub struct GainLoss {
     pub proceeds_usd: f64,
     pub cost_basis_usd: f64,
     pub gain_loss_usd: f64,
+    /// Part of `amount` that no lot covered; it is included at zero basis.
+    #[serde(default)]
+    pub uncovered_amount: f64,
     pub holding_period: HoldingPeriod,
 }
 
 /// Maps "mint:YYYY-MM-DD" -> USD price per unit.
 pub type PriceMap = HashMap<String, f64>;
+
+/// Unix timestamp of midnight UTC on a civil date.
+pub fn ts_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + d - 719469;
+    days * 86400
+}
 
 /// Convert a unix timestamp to a "YYYY-MM-DD" date string (UTC).
 pub fn ts_to_date(ts: i64) -> String {
