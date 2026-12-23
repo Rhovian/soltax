@@ -1,45 +1,37 @@
 use leptos::prelude::*;
-use soltax_common::{EnhancedTransaction, GainLoss};
-use std::collections::HashMap;
+use soltax_common::{
+    EnhancedTransaction, GainLoss, History, REPORT_YEAR_FILE, TRANSACTIONS_FILE, gain_loss_file,
+    ts_from_civil,
+};
+use std::collections::{HashMap, HashSet};
 
 fn main() {
     leptos::mount::mount_to_body(App);
 }
 
-fn derive_wallet(txs: &[EnhancedTransaction]) -> String {
-    let mut counts = std::collections::HashMap::<String, usize>::new();
-    for tx in txs {
-        if let Some(fp) = &tx.fee_payer {
-            *counts.entry(fp.clone()).or_default() += 1;
-        }
-    }
-    counts.into_iter().max_by_key(|(_, c)| *c).map(|(k, _)| k).unwrap_or_default()
-}
-
-async fn load_transactions() -> Result<Vec<EnhancedTransaction>, String> {
-    let resp = gloo_net::http::Request::get("/data/transactions_2025.json")
+async fn load<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
+    let resp = gloo_net::http::Request::get(&format!("/{path}"))
         .send()
         .await
         .map_err(|e| format!("fetch failed: {e}"))?;
     if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(format!("{path}: HTTP {}", resp.status()));
     }
-    resp.json::<Vec<EnhancedTransaction>>()
-        .await
-        .map_err(|e| format!("parse failed: {e}"))
+    resp.json().await.map_err(|e| format!("{path}: parse failed: {e}"))
 }
 
-async fn load_gain_loss() -> Result<Vec<GainLoss>, String> {
-    let resp = gloo_net::http::Request::get("/data/gain_loss.json")
-        .send()
-        .await
-        .map_err(|e| format!("fetch failed: {e}"))?;
-    if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    resp.json::<Vec<GainLoss>>()
-        .await
-        .map_err(|e| format!("parse failed: {e}"))
+/// The portfolio's wallets and their transactions in the reported year.
+async fn load_transactions() -> Result<History, String> {
+    let year: i64 = load(REPORT_YEAR_FILE).await?;
+    let mut history: History = load(TRANSACTIONS_FILE).await?;
+    let in_year = ts_from_civil(year, 1, 1)..ts_from_civil(year + 1, 1, 1);
+    history.transactions.retain(|tx| tx.timestamp.is_some_and(|ts| in_year.contains(&ts)));
+    Ok(history)
+}
+
+async fn load_gain_loss() -> Result<(i64, Vec<GainLoss>), String> {
+    let year = load(REPORT_YEAR_FILE).await?;
+    Ok((year, load(&gain_loss_file(year)).await?))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -77,9 +69,9 @@ fn App() -> impl IntoView {
             <Show when=move || tab.get() == Tab::TaxReport>
                 <Suspense fallback=move || view! { <p>"Loading gain/loss data..."</p> }>
                     {move || gl_resource.get().map(|result| match result.as_ref() {
-                        Ok(records) => {
+                        Ok((year, records)) => {
                             let (gl_data, _) = signal(records.clone());
-                            view! { <TaxReportView records=gl_data /> }.into_any()
+                            view! { <h2>{format!("{year} Tax Report")}</h2> <TaxReportView records=gl_data /> }.into_any()
                         }
                         Err(e) => {
                             let msg = e.clone();
@@ -92,15 +84,14 @@ fn App() -> impl IntoView {
             <Show when=move || tab.get() == Tab::Transactions>
                 <Suspense fallback=move || view! { <p>"Loading transactions..."</p> }>
                     {move || txs_resource.get().map(|result| match result.as_ref() {
-                        Ok(txs) => {
-                            let wallet = derive_wallet(txs);
-                            let filtered = soltax_tax::filter::apply(txs.clone(), &wallet);
+                        Ok(History { wallets, transactions: txs }) => {
+                            let filtered = soltax_tax::filter::apply(txs.clone(), wallets);
                             let total = txs.len();
                             let shown = filtered.len();
                             let (transactions, _) = signal(filtered);
                             view! {
                                 <p>{format!("{shown} transactions ({} filtered out of {total})", total - shown)}</p>
-                                <TransactionTable transactions=transactions />
+                                <TransactionTable transactions=transactions wallets=wallets.clone() />
                             }.into_any()
                         }
                         Err(e) => {
@@ -115,6 +106,10 @@ fn App() -> impl IntoView {
 }
 
 // --- Tax Report ---
+
+fn lacks_basis(r: &GainLoss) -> bool {
+    r.uncovered_amount > 0.0 || (r.cost_basis_usd == 0.0 && r.proceeds_usd > 0.01)
+}
 
 #[derive(Clone)]
 struct MintSummary {
@@ -160,16 +155,20 @@ fn TaxReportView(records: ReadSignal<Vec<GainLoss>>) -> impl IntoView {
                 s.loss += r.gain_loss_usd;
                 if is_lt { lt_loss += r.gain_loss_usd; } else { st_loss += r.gain_loss_usd; }
             }
-            if r.cost_basis_usd == 0.0 && r.proceeds_usd > 0.01 {
+            if lacks_basis(r) {
                 s.zero_basis_count += 1;
-                s.zero_basis_proceeds += r.proceeds_usd;
+                s.zero_basis_proceeds += if r.uncovered_amount > 0.0 {
+                    r.uncovered_amount / r.amount * r.proceeds_usd
+                } else {
+                    r.proceeds_usd
+                };
             }
         }
         for s in map.values_mut() {
             s.net = s.gain + s.loss;
         }
         let mut sorted: Vec<MintSummary> = map.into_values()
-            .filter(|s| s.net.abs() > 0.01)
+            .filter(|s| s.net.abs() > 0.01 || s.zero_basis_count > 0)
             .collect();
         sorted.sort_by(|a, b| b.net.abs().partial_cmp(&a.net.abs()).unwrap());
         (sorted, st_gain, st_loss, lt_gain, lt_loss)
@@ -181,7 +180,7 @@ fn TaxReportView(records: ReadSignal<Vec<GainLoss>>) -> impl IntoView {
         match sel {
             Some(mint) => {
                 let mut filtered: Vec<_> = recs.into_iter()
-                    .filter(|r| r.mint == mint && r.gain_loss_usd.abs() > 0.005)
+                    .filter(|r| r.mint == mint && (r.gain_loss_usd.abs() > 0.005 || lacks_basis(r)))
                     .collect();
                 filtered.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
                 filtered
@@ -266,7 +265,7 @@ fn TaxReportView(records: ReadSignal<Vec<GainLoss>>) -> impl IntoView {
                                     <td style=format!("padding: 0.4rem 0.5rem; text-align: right; font-family: monospace; font-weight: bold; color: {net_color};")>{format!("${:.2}", s.net)}</td>
                                     <td style="padding: 0.4rem 0.5rem; text-align: right; font-family: monospace;">
                                         {if has_zero {
-                                            format!("{} (${:.0})", s.zero_basis_count, s.zero_basis_proceeds)
+                                            format!("{} (${:.2})", s.zero_basis_count, s.zero_basis_proceeds)
                                         } else {
                                             "—".to_string()
                                         }}
@@ -376,6 +375,7 @@ fn DisposalDetail(
                     {make_header("Basis", DisposalSortCol::Basis)}
                     {make_header("Gain/Loss", DisposalSortCol::GainLoss)}
                     <th style="padding: 0.5rem;">"Holding"</th>
+                    <th style="padding: 0.5rem;">"Wallet"</th>
                     <th style="padding: 0.5rem;">"Sig"</th>
                 </tr>
             </thead>
@@ -383,7 +383,7 @@ fn DisposalDetail(
                 {move || sorted().into_iter().map(|r| {
                     let date = format_date(r.timestamp);
                     let gl_color = if r.gain_loss_usd >= 0.0 { "#16a34a" } else { "#dc2626" };
-                    let is_zero_basis = r.cost_basis_usd == 0.0 && r.proceeds_usd > 0.01;
+                    let is_zero_basis = lacks_basis(&r);
                     let row_bg = if is_zero_basis { "background: #fef3c7;" } else { "" };
                     let holding = match r.holding_period {
                         soltax_common::HoldingPeriod::ShortTerm => "ST",
@@ -407,6 +407,7 @@ fn DisposalDetail(
                                 {format!("${:.2}", r.gain_loss_usd)}
                             </td>
                             <td style="padding: 0.4rem 0.5rem;">{holding}</td>
+                            <td style="padding: 0.4rem 0.5rem; font-family: monospace;">{short_addr(&r.wallet)}</td>
                             <td style="padding: 0.4rem 0.5rem; font-family: monospace;">
                                 <a href={solscan_url} target="_blank" style="color: #0066cc; text-decoration: none;">{sig_short}</a>
                             </td>
@@ -446,41 +447,32 @@ fn short_addr(addr: &str) -> String {
     }
 }
 
-fn summarize_native(tx: &EnhancedTransaction, wallet: &str) -> String {
-    let mut in_lam: u64 = 0;
-    let mut out_lam: u64 = 0;
-    for nt in &tx.native_transfers {
-        if nt.to_user_account.as_deref() == Some(wallet) {
-            in_lam += nt.amount;
-        }
-        if nt.from_user_account.as_deref() == Some(wallet) {
-            out_lam += nt.amount;
-        }
+/// "+" into the portfolio, "-" out of it, "↔" between two of its wallets.
+fn direction(from: &Option<String>, to: &Option<String>, wallets: &HashSet<String>) -> Option<&'static str> {
+    let owned = |account: &Option<String>| account.as_ref().is_some_and(|a| wallets.contains(a));
+    match (owned(from), owned(to)) {
+        (true, true) => Some("↔"),
+        (false, true) => Some("+"),
+        (true, false) => Some("-"),
+        (false, false) => None,
     }
-    let mut parts = Vec::new();
-    if in_lam > 0 {
-        parts.push(format!("+{} SOL", format_sol(in_lam)));
-    }
-    if out_lam > 0 {
-        parts.push(format!("-{} SOL", format_sol(out_lam)));
-    }
-    parts.join(", ")
 }
 
-fn summarize_tokens(tx: &EnhancedTransaction, wallet: &str) -> Vec<(String, String, String)> {
+fn summarize_native(tx: &EnhancedTransaction, wallets: &HashSet<String>) -> String {
+    ["+", "-", "↔"].into_iter().filter_map(|dir| {
+        let lamports: u64 = tx.native_transfers.iter()
+            .filter(|nt| direction(&nt.from_user_account, &nt.to_user_account, wallets) == Some(dir))
+            .map(|nt| nt.amount)
+            .sum();
+        (lamports > 0).then(|| format!("{dir}{} SOL", format_sol(lamports)))
+    }).collect::<Vec<_>>().join(", ")
+}
+
+fn summarize_tokens(tx: &EnhancedTransaction, wallets: &HashSet<String>) -> Vec<(&'static str, String, String)> {
     tx.token_transfers.iter().filter_map(|tt| {
-        let is_in = tt.to_user_account.as_deref() == Some(wallet);
-        let is_out = tt.from_user_account.as_deref() == Some(wallet);
-        if !is_in && !is_out {
-            return None;
-        }
-        let dir = if is_in { "+" } else { "-" };
+        let dir = direction(&tt.from_user_account, &tt.to_user_account, wallets)?;
         let mint = tt.mint.as_deref().unwrap_or("???");
-        Some((
-            dir.to_string(),
-            format!("{:.4}", tt.token_amount),
-            short_addr(mint),
-        ))
+        Some((dir, format!("{:.4}", tt.token_amount), short_addr(mint)))
     }).collect()
 }
 
@@ -532,9 +524,10 @@ fn SortHeader(
 }
 
 #[component]
-fn TransactionTable(transactions: ReadSignal<Vec<EnhancedTransaction>>) -> impl IntoView {
-    let wallet = derive_wallet(&transactions.get_untracked());
-
+fn TransactionTable(
+    transactions: ReadSignal<Vec<EnhancedTransaction>>,
+    wallets: HashSet<String>,
+) -> impl IntoView {
     let (sort_col, set_sort_col) = signal(SortCol::Date);
     let (sort_dir, set_sort_dir) = signal(SortDir::Desc);
 
@@ -548,7 +541,7 @@ fn TransactionTable(transactions: ReadSignal<Vec<EnhancedTransaction>>) -> impl 
     });
 
     let sorted = move || {
-        let w = wallet.clone();
+        let w = wallets.clone();
         let col = sort_col.get();
         let dir = sort_dir.get();
         let mut txs = transactions.get();

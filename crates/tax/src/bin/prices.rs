@@ -1,3 +1,4 @@
+use soltax_common::ts_from_civil;
 use std::collections::BTreeMap;
 use std::fs;
 use std::time::Duration;
@@ -9,15 +10,7 @@ const LLAMA_BASE: &str = "https://coins.llama.fi";
 /// Convert "YYYY-MM-DD" to a unix timestamp (noon UTC to avoid edge issues).
 fn date_to_timestamp(date: &str) -> i64 {
     let parts: Vec<i64> = date.split('-').map(|p| p.parse().unwrap()).collect();
-    let (y, m, d) = (parts[0], parts[1], parts[2]);
-
-    // Days from civil date (simplified)
-    let y2 = if m <= 2 { y - 1 } else { y };
-    let m2 = if m <= 2 { m + 9 } else { m - 3 };
-    let days = 365 * y2 + y2 / 4 - y2 / 100 + y2 / 400 + (m2 * 153 + 2) / 5 + d - 719469;
-
-    // Noon UTC
-    days * 86400 + 43200
+    ts_from_civil(parts[0], parts[1], parts[2]) + 43200
 }
 
 async fn fetch_price(
